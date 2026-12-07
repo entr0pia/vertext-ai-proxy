@@ -55,3 +55,34 @@ def test_embedding_response_serialization():
     assert len(dumped["data"]) == 2
     assert dumped["data"][0]["embedding"] == [0.1, 0.2, 0.3]
     assert dumped["usage"]["total_tokens"] == 10
+
+
+def test_embedding_request_encoding_format_validation():
+    req_default = EmbeddingRequest(model="text-embedding-004", input="hello")
+    assert req_default.encoding_format == "float"
+
+    req_base64 = EmbeddingRequest(
+        model="gemini-embedding-2",
+        input="hello",
+        encoding_format="base64",
+    )
+    assert req_base64.encoding_format == "base64"
+
+    with pytest.raises(ValidationError):
+        EmbeddingRequest(
+            model="text-embedding-004",
+            input="hello",
+            encoding_format="int8",
+        )
+
+
+def test_embedding_response_base64_serialization():
+    resp = EmbeddingResponse(
+        model="gemini-embedding-2",
+        data=[
+            EmbeddingObject(index=0, embedding="zczMPc3MTD7NzMw+"),
+        ],
+        usage=EmbeddingUsage(prompt_tokens=4, total_tokens=4),
+    )
+    dumped = resp.model_dump()
+    assert dumped["data"][0]["embedding"] == "zczMPc3MTD7NzMw+"

@@ -1,5 +1,6 @@
 import base64
 import json
+import struct
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -164,9 +165,68 @@ async def test_sdk_embeddings_create():
             dimensions=4,
         )
         assert len(emb.data) == 2
-        assert emb.data[0].embedding == [0.1, 0.2, 0.3, 0.4]
-        assert emb.data[1].embedding == [0.5, 0.6, 0.7, 0.8]
+        assert emb.data[0].embedding == pytest.approx([0.1, 0.2, 0.3, 0.4], rel=1e-6)
+        assert emb.data[1].embedding == pytest.approx([0.5, 0.6, 0.7, 0.8], rel=1e-6)
         assert emb.data[1].index == 1
+
+
+@pytest.mark.asyncio
+async def test_sdk_embeddings_explicit_encoding_formats():
+    mock_http = MagicMock(spec=httpx.AsyncClient)
+    mock_http.post = AsyncMock(
+        side_effect=[
+            # 1) Explicit float on gemini-embedding-2
+            httpx.Response(200, json={"embedding": {"values": [0.1, 0.2, 0.3, 0.4]}}),
+            # 2) Explicit base64 on gemini-embedding-001 (:predict)
+            httpx.Response(
+                200,
+                json={
+                    "predictions": [
+                        {
+                            "embeddings": {
+                                "values": [0.1, -0.2, 0.3, 0.4],
+                                "statistics": {"token_count": 4},
+                            }
+                        }
+                    ]
+                },
+            ),
+            # 3) Explicit base64 on gemini-embedding-2 (:embedContent)
+            httpx.Response(200, json={"embedding": {"values": [0.5, 0.6, 0.7, 0.8]}}),
+        ]
+    )
+    mock_http.aclose = AsyncMock()
+
+    app = _make_app(mock_http)
+    async with _make_sdk_client(app) as sdk:
+        emb_float = await sdk.embeddings.create(
+            model="gemini-embedding-2",
+            input="exact float check",
+            encoding_format="float",
+        )
+        assert emb_float.data[0].embedding == [0.1, 0.2, 0.3, 0.4]
+
+        emb_b64_predict = await sdk.embeddings.create(
+            model="gemini-embedding-001",
+            input="base64 predict check",
+            encoding_format="base64",
+        )
+        assert isinstance(emb_b64_predict.data[0].embedding, str)
+        raw_predict = base64.b64decode(emb_b64_predict.data[0].embedding)
+        assert list(struct.unpack("<4f", raw_predict)) == pytest.approx(
+            [0.1, -0.2, 0.3, 0.4], rel=1e-6
+        )
+
+        emb_b64_gemini = await sdk.embeddings.create(
+            model="gemini-embedding-2",
+            input="base64 gemini check",
+            encoding_format="base64",
+        )
+        assert isinstance(emb_b64_gemini.data[0].embedding, str)
+        raw_gemini = base64.b64decode(emb_b64_gemini.data[0].embedding)
+        assert list(struct.unpack("<4f", raw_gemini)) == pytest.approx(
+            [0.5, 0.6, 0.7, 0.8], rel=1e-6
+        )
 
 
 @pytest.mark.asyncio

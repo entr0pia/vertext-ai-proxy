@@ -81,7 +81,7 @@ The proxy SHALL expose a `/v1/models` endpoint returning available models, a `/v
 - **THEN** the proxy normalizes the model identifier to `google/gemini-3.8-flash` before proxying upstream
 
 ### Requirement: Embeddings Proxying and Schema Translation
-The proxy SHALL expose an OpenAI-compatible `POST /v1/embeddings` endpoint that validates authentication, accepts standard OpenAI embedding payloads, routes requests to the appropriate upstream Vertex AI protocol (either `:predict` for traditional models or `:embedContent`/`:batchEmbedContents` for Gemini multimodal models), and returns embeddings in standard OpenAI format.
+The proxy SHALL expose an OpenAI-compatible `POST /v1/embeddings` endpoint that validates authentication, accepts standard OpenAI embedding payloads (including optional `dimensions` and `encoding_format`), routes requests to the appropriate upstream Vertex AI protocol (either `:predict` for traditional models or `:embedContent`/`:batchEmbedContents` for Gemini multimodal models), and returns embeddings in standard OpenAI format—emitting JSON float arrays when `encoding_format` is `"float"` (or omitted) and little-endian IEEE 754 `float32` Base64 strings when `encoding_format` is `"base64"`.
 
 #### Scenario: Single string input embedding generation
 - **WHEN** an authorized client sends a POST request to `/v1/embeddings` with `"input": "text to embed"` and a traditional model name (e.g. `text-embedding-004`)
@@ -114,6 +114,22 @@ The proxy SHALL expose an OpenAI-compatible `POST /v1/embeddings` endpoint that 
 #### Scenario: Gemini embedding dimension scaling
 - **WHEN** an authorized client requests embeddings for `gemini-embedding-2` with `"dimensions": 768`
 - **THEN** the proxy sets `outputDimensionality: 768` in the upstream Gemini embedding payload, returning vectors scaled to the requested dimension
+
+#### Scenario: Base64 encoding format for traditional embedding models
+- **WHEN** an authorized client sends a POST request to `/v1/embeddings` with `"encoding_format": "base64"` and a traditional model (e.g. `text-embedding-004` or `gemini-embedding-001`)
+- **THEN** the proxy queries the upstream `:predict` endpoint as usual, packs each returned float vector as little-endian IEEE 754 `float32` bytes (`<Nf`), Base64-encodes the bytes to an ASCII string, and returns that string in `data[i].embedding`
+
+#### Scenario: Base64 encoding format for Gemini multimodal embedding models
+- **WHEN** an authorized client sends a POST request to `/v1/embeddings` with `"encoding_format": "base64"` and `gemini-embedding-2` (single or batch input, with or without `dimensions`)
+- **THEN** the proxy queries the upstream Gemini embedding endpoint, packs each returned float vector as little-endian IEEE 754 `float32` bytes (`<Nf`), Base64-encodes the bytes to an ASCII string, and returns that string in `data[i].embedding` preserving input indices
+
+#### Scenario: Default float encoding format preserved
+- **WHEN** an authorized client omits `encoding_format` or passes `"encoding_format": "float"`
+- **THEN** the proxy returns each `data[i].embedding` as a JSON array of floats (`list[float]`) without Base64 encoding
+
+#### Scenario: Invalid encoding_format value rejected
+- **WHEN** an authorized client sends an unsupported `encoding_format` value (e.g. `"int8"` or `"hex"`)
+- **THEN** the proxy rejects the request with HTTP 400 Bad Request and an OpenAI-compatible `invalid_request_error` payload
 
 ### Requirement: Command Line Interface and Scaffolding
 The proxy SHALL provide a command-line interface executable named `vap` supporting subcommands to scaffold configurations (`vap init`) and launch the proxy server (`vap run`).

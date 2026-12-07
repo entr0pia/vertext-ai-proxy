@@ -43,7 +43,7 @@ class EmbeddingObject(BaseModel):
 
     object: Literal["embedding"] = "embedding"
     index: int
-    embedding: list[float]
+    embedding: list[float] | str
 
 
 class EmbeddingUsage(BaseModel):
