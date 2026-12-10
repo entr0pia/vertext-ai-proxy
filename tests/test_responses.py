@@ -525,12 +525,49 @@ def test_interactions_translate_request_turns_and_function_result():
     )
     multi_payload = translate_request_to_interactions(multi_req, function_call_names={})
     assert multi_payload["input"] == [
-        {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-        {"role": "model", "content": [{"type": "text", "text": "Hello!"}]},
-        {"role": "user", "content": [{"type": "text", "text": "How are you?"}]},
+        {"type": "user_input", "content": [{"type": "text", "text": "Hi"}]},
+        {"type": "model_output", "content": [{"type": "text", "text": "Hello!"}]},
+        {"type": "user_input", "content": [{"type": "text", "text": "How are you?"}]},
     ]
     assert multi_payload["generation_config"]["tool_choice"] == "any"
     assert multi_payload["response_format"] == {"type": "text", "mime_type": "application/json"}
+
+    # Stateless multi-turn input mixing user turn, function_call, and function_call_output
+    stateless_tool_req = ResponseCreateRequest(
+        model="gemini-3.8-flash",
+        input=[
+            {"role": "user", "content": "Weather in Tokyo?"},
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "arguments": '{"city": "Tokyo"}',
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": '{"temp": 22}',
+            },
+        ],
+    )
+    stateless_tool_payload = translate_request_to_interactions(
+        stateless_tool_req, function_call_names={}
+    )
+    assert stateless_tool_payload["input"] == [
+        {"type": "user_input", "content": [{"type": "text", "text": "Weather in Tokyo?"}]},
+        {
+            "type": "function_call",
+            "id": "call_1",
+            "name": "get_weather",
+            "arguments": {"city": "Tokyo"},
+        },
+        {
+            "type": "function_result",
+            "name": "get_weather",
+            "call_id": "call_1",
+            "result": [{"type": "text", "text": '{"temp": 22}'}],
+        },
+    ]
 
     tool_req = ResponseCreateRequest(
         model="gemini-3.8-flash",
