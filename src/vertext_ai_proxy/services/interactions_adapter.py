@@ -274,15 +274,15 @@ def translate_request_to_interactions(
         elif len(parsed_entries) == 1 and parsed_entries[0][0] == "user":
             interactions_input = parsed_entries[0][1]
         else:
-            turns: list[dict[str, Any]] = []
+            steps: list[dict[str, Any]] = []
             for kind, content_val in parsed_entries:
-                if kind == "function_call":
-                    turns.append({"role": "model", "content": [content_val]})
-                elif kind == "function_result":
-                    turns.append({"role": "user", "content": [content_val]})
+                if kind == "user":
+                    steps.append({"type": "user_input", "content": content_val})
+                elif kind == "model":
+                    steps.append({"type": "model_output", "content": content_val})
                 else:
-                    turns.append({"role": kind, "content": content_val})
-            interactions_input = turns
+                    steps.append(content_val)
+            interactions_input = steps
 
     payload: dict[str, Any] = {
         "model": strip_model_prefix(request.model),
