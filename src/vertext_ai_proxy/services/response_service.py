@@ -1,6 +1,6 @@
 import asyncio
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 import json
 import logging
 import mimetypes
@@ -22,6 +22,7 @@ from vertext_ai_proxy.services.interactions_adapter import (
     build_openai_response_object,
     empty_usage,
     extract_function_calls_from_interaction,
+    strip_model_prefix,
     translate_interaction_to_openai_response,
     translate_request_to_interactions,
 )
@@ -33,6 +34,51 @@ logger = logging.getLogger(__name__)
 _DATA_URI_RE = re.compile(r"^data:([^;]+);base64,(.+)$", re.DOTALL)
 _DEFAULT_CALL_NAME_CACHE_LIMIT = 2000
 _DEFAULT_INTERACTIONS_403_COOLDOWN_SECONDS = 300.0
+
+# Vertex AI v1beta1 Interactions API 不支持的历史对话模型集合与前缀。
+# 新代对话模型默认原生支持 Interactions API，此清单仅覆盖已冻结的遗留模型。
+INTERACTIONS_UNSUPPORTED_MODEL_PREFIXES: tuple[str, ...] = (
+    "gemini-1.5-",
+    "gemini-2.0-",
+    "gemini-2.5-",
+)
+INTERACTIONS_UNSUPPORTED_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-3-flash-preview",
+        "gemini-3-pro-preview",
+    }
+)
+
+
+def is_interactions_unsupported_model(
+    model: str,
+    extra_models: Iterable[str] | None = None,
+) -> bool:
+    """判断模型是否属于不支持 Vertex AI Interactions API 的模型。
+
+    默认覆盖内置的已冻结历史对话模型清单，并叠加配置文件中用户手动补充的
+    `proxy.interactions_unsupported_models`（支持精确模型名及末尾 `*` 前缀通配，
+    自动忽略 `google/` 前缀与大小写）。
+    """
+    normalized = strip_model_prefix(model).strip().lower()
+    if not normalized:
+        return False
+    if normalized in INTERACTIONS_UNSUPPORTED_MODELS:
+        return True
+    if normalized.startswith(INTERACTIONS_UNSUPPORTED_MODEL_PREFIXES):
+        return True
+    if extra_models:
+        for raw_pattern in extra_models:
+            pattern = strip_model_prefix(raw_pattern).strip().lower()
+            if not pattern:
+                continue
+            if pattern.endswith("*"):
+                prefix = pattern[:-1]
+                if prefix and normalized.startswith(prefix):
+                    return True
+            elif normalized == pattern:
+                return True
+    return False
 
 
 class ResponseService:
@@ -106,6 +152,16 @@ class ResponseService:
             ):
                 return await self._create_local(request)
             if self._is_interactions_in_cooldown():
+                return await self._create_local(request)
+            if not prev_id and is_interactions_unsupported_model(
+                request.model,
+                extra_models=self.client.config.proxy.interactions_unsupported_models,
+            ):
+                logger.info(
+                    "Model '%s' is marked as unsupported by Vertex AI Interactions API; "
+                    "routing directly to local :generateContent + ResponseStore backend (auto mode).",
+                    request.model,
+                )
                 return await self._create_local(request)
             return await self._create_interactions(request, allow_403_fallback=True)
 

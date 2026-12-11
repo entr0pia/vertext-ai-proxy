@@ -196,6 +196,10 @@ The proxy SHALL support a `proxy.responses_backend` configuration setting accept
 - **WHEN** `proxy.responses_backend` is `"auto"` and an authorized client references a locally stored `resp_*` identifier via `previous_response_id`, `GET`, `DELETE`, or `cancel`
 - **THEN** the proxy routes that request directly to the local in-memory store and `:generateContent` backend rather than sending a local `resp_*` ID to Vertex AI `/interactions`
 
+#### Scenario: Auto mode routes known or configured unsupported models directly to local backend
+- **WHEN** `proxy.responses_backend` is `"auto"`, `previous_response_id` is not an upstream Interactions ID, and the requested model matches either the built-in legacy chat model list (`gemini-2.5-*`, `gemini-2.0-*`, `gemini-1.5-*`, `gemini-3-flash-preview`, `gemini-3-pro-preview`) or a user-configured entry in `proxy.interactions_unsupported_models` (exact name or trailing `*` prefix)
+- **THEN** the proxy bypasses Vertex AI `/interactions` and routes the request directly to the local `:generateContent` / `:streamGenerateContent` + in-memory store backend without incurring an upstream HTTP 400 round-trip
+
 #### Scenario: Explicit interactions mode surfaces upstream 403 error without silent fallback
 - **WHEN** `proxy.responses_backend` is explicitly set to `"interactions"` and Vertex AI returns HTTP 403 (`PERMISSION_DENIED`)
 - **THEN** the proxy does not silently fall back to the local backend and returns HTTP 403 with an OpenAI-compatible error payload

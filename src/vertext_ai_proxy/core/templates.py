@@ -26,10 +26,16 @@ proxy:
   # http_proxy: "http://127.0.0.1:7890"
 
   # 可选：/v1/responses 后端模式（默认 auto）
-  # - auto: 优先使用 Vertex AI 原生 Interactions API（服务端持久化状态），遇 403 权限不足时自动降级到本地内存态
+  # - auto: 优先使用 Vertex AI 原生 Interactions API（服务端持久化状态），已知不支持的历史模型直接降级，遇 403 权限不足时自动降级到本地内存态
   # - interactions: 强制使用 Vertex AI 原生 Interactions API（需服务账号具备 roles/aiplatform.user 权限）
   # - local: 仅使用 :generateContent + 本地内存态 ResponseStore
   # responses_backend: "auto"
+
+  # 可选：手动补充不支持 Vertex AI Interactions API 的模型列表（仅 auto 模式生效，与内置历史对话模型列表叠加）
+  # 支持精确模型名或末尾 * 前缀通配（如 "gemini-3-pro-image"、"my-legacy-*"）
+  # interactions_unsupported_models:
+  #   - "gemini-3-pro-image"
+  #   - "gemini-nano-banana-2.1"
 
   # 可选：/v1/responses 内存会话状态缓存上限与过期时间（秒，仅 local/降级模式生效）
   # response_store_max_items: 500

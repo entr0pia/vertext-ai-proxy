@@ -23,6 +23,7 @@ def _make_app(
     max_items: int = 500,
     ttl_seconds: int = 3600,
     responses_backend: str = "local",
+    interactions_unsupported_models: list[str] | None = None,
 ):
     config = AppConfig(
         proxy=ProxyConfig(
@@ -30,6 +31,7 @@ def _make_app(
             responses_backend=responses_backend,
             response_store_max_items=max_items,
             response_store_ttl_seconds=ttl_seconds,
+            interactions_unsupported_models=interactions_unsupported_models or [],
         ),
         gcp=GCPConfig(project_id="test-proj", location="global"),
     )
@@ -1060,3 +1062,278 @@ def test_responses_explicit_interactions_mode_surfaces_403():
     assert resp.status_code == 403
     assert "Permission denied on interactions" in resp.json()["error"]["message"]
     assert mock_http.post.call_count == 1
+
+
+def test_is_interactions_unsupported_model():
+    from vertext_ai_proxy.services.response_service import (
+        is_interactions_unsupported_model,
+    )
+
+    # Unsupported legacy chat models (with/without prefix & case variations)
+    for model in (
+        "gemini-2.5-flash",
+        "google/gemini-2.5-pro",
+        "GEMINI-2.5-FLASH-LITE",
+        "gemini-2.0-flash",
+        "gemini-1.5-pro-002",
+        "gemini-3-flash-preview",
+        "google/gemini-3-pro-preview",
+    ):
+        assert is_interactions_unsupported_model(model) is True, model
+
+    # Supported modern chat models must remain on native Interactions API
+    for model in (
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "google/gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-carbon",
+    ):
+        assert is_interactions_unsupported_model(model) is False, model
+
+    # Extra user-configured models (exact match, trailing wildcard, prefix stripped, ignore bare '*')
+    extra = ["google/gemini-3-pro-image", "my-custom-*", "*", "  "]
+    assert is_interactions_unsupported_model("gemini-3-pro-image", extra_models=extra) is True
+    assert is_interactions_unsupported_model("google/GEMINI-3-PRO-IMAGE", extra_models=extra) is True
+    assert is_interactions_unsupported_model("my-custom-v1", extra_models=extra) is True
+    assert is_interactions_unsupported_model("gemini-2.5-flash", extra_models=extra) is True
+    assert is_interactions_unsupported_model("gemini-3.8-flash", extra_models=extra) is False
+
+
+def test_responses_auto_mode_custom_configured_unsupported_models():
+    called_urls: list[str] = []
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        called_urls.append(url)
+        if url.endswith("/interactions"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "ChA_modern_cfg",
+                    "status": "completed",
+                    "model": "gemini-4-hydrogen",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Native OK"}]}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "Custom local OK"}]}}],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 3, "totalTokenCount": 6},
+            },
+        )
+
+    mock_http = MagicMock(spec=httpx.AsyncClient)
+    mock_http.post = AsyncMock(side_effect=fake_post)
+    mock_http.aclose = AsyncMock()
+
+    client = TestClient(
+        _make_app(
+            mock_http,
+            responses_backend="auto",
+            interactions_unsupported_models=["gemini-3-pro-image", "gemini-exp-*"],
+        )
+    )
+    headers = {"Authorization": "Bearer sk-resp-test-key"}
+
+    r1 = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "google/gemini-3-pro-image", "input": "Hello"},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["id"].startswith("resp_")
+    assert called_urls[0].endswith(":generateContent")
+
+    r2 = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "gemini-exp-1206", "input": "Wildcard match"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["id"].startswith("resp_")
+    assert called_urls[1].endswith(":generateContent")
+
+    # Built-in legacy list remains active alongside custom list
+    r3 = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "gemini-2.5-flash", "input": "Built-in legacy"},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["id"].startswith("resp_")
+    assert called_urls[2].endswith(":generateContent")
+
+    # Unlisted modern model still uses native Interactions API
+    r4 = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "gemini-4-hydrogen", "input": "Modern"},
+    )
+    assert r4.status_code == 200
+    assert r4.json()["id"] == "ChA_modern_cfg"
+    assert called_urls[3].endswith("/interactions")
+
+
+def test_responses_auto_mode_direct_local_fallback_for_legacy_models():
+    called_urls: list[str] = []
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        called_urls.append(url)
+        if url.endswith("/interactions"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "ChA_modern_1",
+                    "status": "completed",
+                    "model": "gemini-3.8-flash",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Modern OK"}]}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "Legacy local OK"}]}}],
+                "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 3, "totalTokenCount": 7},
+            },
+        )
+
+    mock_http = MagicMock(spec=httpx.AsyncClient)
+    mock_http.post = AsyncMock(side_effect=fake_post)
+    mock_http.aclose = AsyncMock()
+
+    client = TestClient(_make_app(mock_http, responses_backend="auto"))
+    headers = {"Authorization": "Bearer sk-resp-test-key"}
+
+    # Legacy model bypasses /interactions directly and returns local resp_* ID
+    r1 = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "google/gemini-2.5-flash", "input": "Hello legacy"},
+    )
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["id"].startswith("resp_")
+    assert b1["output_text"] == "Legacy local OK"
+    assert len(called_urls) == 1
+    assert called_urls[0].endswith(":generateContent")
+
+    # Follow-up with local previous_response_id stays on local backend
+    r2 = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "gemini-3-flash-preview", "previous_response_id": b1["id"], "input": "Next"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["id"].startswith("resp_")
+    assert len(called_urls) == 2
+    assert called_urls[1].endswith(":generateContent")
+
+    # Modern model is unaffected and still routes to native Interactions API
+    r3 = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "gemini-3.8-flash", "input": "Hello modern"},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["id"] == "ChA_modern_1"
+    assert r3.json()["output_text"] == "Modern OK"
+    assert len(called_urls) == 3
+    assert called_urls[2].endswith("/interactions")
+
+
+@pytest.mark.asyncio
+async def test_responses_auto_mode_streaming_direct_local_fallback_for_legacy_model():
+    local_stream = MagicMock()
+    local_stream.status_code = 200
+
+    async def fake_local_lines():
+        yield 'data: {"candidates":[{"content":{"parts":[{"text":"Legacy stream OK"}]}}]}'
+
+    local_stream.aiter_lines = fake_local_lines
+    local_stream.aclose = AsyncMock()
+
+    urls: list[str] = []
+
+    def fake_build_request(method, url, headers=None, json=None, timeout=None):
+        urls.append(url)
+        return MagicMock(url=url)
+
+    mock_http = MagicMock(spec=httpx.AsyncClient)
+    mock_http.build_request = MagicMock(side_effect=fake_build_request)
+    mock_http.send = AsyncMock(return_value=local_stream)
+    mock_http.aclose = AsyncMock()
+
+    app = _make_app(mock_http, responses_backend="auto")
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/v1/responses",
+            headers={"Authorization": "Bearer sk-resp-test-key"},
+            json={"model": "gemini-2.5-flash", "input": "Stream legacy", "stream": True},
+        )
+        assert resp.status_code == 200
+        assert "Legacy stream OK" in resp.text
+        assert len(urls) == 1
+        assert ":streamGenerateContent?alt=sse" in urls[0]
+
+
+def test_responses_explicit_interactions_mode_does_not_bypass_legacy_model():
+    called_urls: list[str] = []
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        called_urls.append(url)
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Model 'gemini-2.5-flash' is not supported by the Interactions API."}},
+        )
+
+    mock_http = MagicMock(spec=httpx.AsyncClient)
+    mock_http.post = AsyncMock(side_effect=fake_post)
+    mock_http.aclose = AsyncMock()
+
+    client = TestClient(_make_app(mock_http, responses_backend="interactions"))
+    resp = client.post(
+        "/v1/responses",
+        headers={"Authorization": "Bearer sk-resp-test-key"},
+        json={"model": "gemini-2.5-flash", "input": "Strict mode test"},
+    )
+    assert resp.status_code == 400
+    assert "not supported by the Interactions API" in resp.json()["error"]["message"]
+    assert len(called_urls) == 1
+    assert called_urls[0].endswith("/interactions")
+
+
+def test_responses_auto_mode_upstream_prev_id_does_not_fall_back_blindly():
+    called_urls: list[str] = []
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        called_urls.append(url)
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Model 'gemini-2.5-flash' is not supported by the Interactions API."}},
+        )
+
+    mock_http = MagicMock(spec=httpx.AsyncClient)
+    mock_http.post = AsyncMock(side_effect=fake_post)
+    mock_http.aclose = AsyncMock()
+
+    client = TestClient(_make_app(mock_http, responses_backend="auto"))
+    resp = client.post(
+        "/v1/responses",
+        headers={"Authorization": "Bearer sk-resp-test-key"},
+        json={
+            "model": "gemini-2.5-flash",
+            "previous_response_id": "ChA_upstream_interaction_id",
+            "input": "Cross-backend follow-up",
+        },
+    )
+    assert resp.status_code == 400
+    assert len(called_urls) == 1
+    assert called_urls[0].endswith("/interactions")

@@ -96,6 +96,9 @@ server:
 proxy:
   api_keys:
     - "sk-custom-from-yaml"
+  interactions_unsupported_models:
+    - "gemini-3-pro-image"
+    - "custom-legacy-*"
 """
     config_file = tmp_path / "custom.yaml"
     config_file.write_text(yaml_content, encoding="utf-8")
@@ -104,6 +107,15 @@ proxy:
     assert loaded.server.host == "0.0.0.0"
     assert loaded.server.port == 9000
     assert loaded.proxy.api_keys == ["sk-custom-from-yaml"]
+    assert loaded.proxy.interactions_unsupported_models == [
+        "gemini-3-pro-image",
+        "custom-legacy-*",
+    ]
+
+
+def test_default_interactions_unsupported_models_is_empty():
+    config = AppConfig()
+    assert config.proxy.interactions_unsupported_models == []
 
 
 def test_load_config_local_priority(tmp_path: Path, monkeypatch):
