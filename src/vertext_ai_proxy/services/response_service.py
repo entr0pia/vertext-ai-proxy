@@ -13,6 +13,10 @@ from fastapi import Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from vertext_ai_proxy.core.exceptions import OpenAIAPIException
+from vertext_ai_proxy.models import (
+    should_enable_thinking_summary,
+    supports_thinking_summary,
+)
 from vertext_ai_proxy.schemas.responses import (
     ResponseCreateRequest,
     ResponseDeleteResult,
@@ -224,6 +228,7 @@ class ResponseService:
             request=request,
             function_call_names=function_call_names,
             stream=request.stream,
+            thinking_summary_mode=self.client.config.proxy.thinking_summary_mode,
         )
         self._remember_function_calls(function_call_names)
 
@@ -743,8 +748,8 @@ class ResponseService:
             )
 
         resp_json = resp.json()
-        output_items, combined_text, model_parts, usage = self._parse_vertex_response(
-            resp_json, function_call_names
+        output_items, combined_text, model_parts, usage, reasoning_summary = (
+            self._parse_vertex_response(resp_json, function_call_names)
         )
 
         final_resp = self._build_openai_response(
@@ -755,6 +760,7 @@ class ResponseService:
             output_items=output_items,
             output_text=combined_text,
             usage=usage,
+            reasoning_summary=reasoning_summary,
         )
 
         if request.store:
@@ -840,6 +846,7 @@ class ResponseService:
 
             output_items: list[dict[str, Any]] = []
             model_parts: list[dict[str, Any]] = []
+            thought_chunks: list[str] = []
             accumulated_text = ""
             text_item_id: str | None = None
             text_output_index: int | None = None
@@ -878,6 +885,9 @@ class ResponseService:
                         if "text" in part and isinstance(part["text"], str):
                             delta_text = part["text"]
                             if not delta_text:
+                                continue
+                            if part.get("thought") is True:
+                                thought_chunks.append(delta_text)
                                 continue
                             if text_item_id is None:
                                 text_item_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -1030,6 +1040,7 @@ class ResponseService:
                     output_items=output_items,
                     output_text=accumulated_text,
                     usage=latest_usage,
+                    reasoning_summary="".join(thought_chunks) if thought_chunks else None,
                 )
 
                 if request.store:
@@ -1250,25 +1261,51 @@ class ResponseService:
         if request.max_output_tokens is not None:
             gen_config["maxOutputTokens"] = request.max_output_tokens
 
-        # Reasoning effort 映射
-        if isinstance(request.reasoning, dict) and request.reasoning.get("effort"):
-            effort = str(request.reasoning["effort"]).lower()
-            clean_model = request.model.split("/")[-1].lower()
-            if clean_model.startswith("gemini-2.5"):
-                budget_map = {"minimal": 512, "low": 1024, "medium": 4096, "high": 16384}
-                gen_config["thinkingConfig"] = {
-                    "thinkingBudget": budget_map.get(effort, 4096)
-                }
-            else:
-                level_map = {
-                    "minimal": "LOW",
-                    "low": "LOW",
-                    "medium": "MEDIUM",
-                    "high": "HIGH",
-                }
-                gen_config["thinkingConfig"] = {
-                    "thinkingLevel": level_map.get(effort, "MEDIUM")
-                }
+        # Reasoning effort & 思考摘要映射
+        reasoning_effort: str | None = None
+        reasoning_summary_pref: str | None = None
+        if isinstance(request.reasoning, dict):
+            if request.reasoning.get("effort"):
+                reasoning_effort = str(request.reasoning["effort"]).strip().lower()
+                if reasoning_effort != "none":
+                    clean_model = request.model.split("/")[-1].lower()
+                    if clean_model.startswith("gemini-2.5"):
+                        budget_map = {"minimal": 512, "low": 1024, "medium": 4096, "high": 16384}
+                        gen_config["thinkingConfig"] = {
+                            "thinkingBudget": budget_map.get(reasoning_effort, 4096)
+                        }
+                    else:
+                        level_map = {
+                            "minimal": "LOW",
+                            "low": "LOW",
+                            "medium": "MEDIUM",
+                            "high": "HIGH",
+                        }
+                        gen_config["thinkingConfig"] = {
+                            "thinkingLevel": level_map.get(reasoning_effort, "MEDIUM")
+                        }
+            if request.reasoning.get("summary"):
+                reasoning_summary_pref = str(request.reasoning["summary"]).strip().lower()
+
+        include_thoughts: bool | None = None
+        if reasoning_summary_pref in ("none", "off"):
+            include_thoughts = False
+        elif reasoning_summary_pref:
+            include_thoughts = True
+        elif (
+            reasoning_effort != "none"
+            and supports_thinking_summary(request.model)
+            and should_enable_thinking_summary(
+                self.client.config.proxy.thinking_summary_mode,
+                bool(request.stream),
+            )
+        ):
+            include_thoughts = True
+
+        if include_thoughts is True:
+            gen_config.setdefault("thinkingConfig", {})["includeThoughts"] = True
+        elif include_thoughts is False and "thinkingConfig" in gen_config:
+            gen_config["thinkingConfig"]["includeThoughts"] = False
 
         # Structured output (text.format) 映射
         if isinstance(request.text, dict) and isinstance(request.text.get("format"), dict):
@@ -1330,9 +1367,10 @@ class ResponseService:
         self,
         resp_json: dict[str, Any],
         function_call_names: dict[str, str],
-    ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], dict[str, Any], str | None]:
         output_items: list[dict[str, Any]] = []
         text_chunks: list[str] = []
+        thought_chunks: list[str] = []
         model_parts: list[dict[str, Any]] = []
 
         candidates = resp_json.get("candidates") or []
@@ -1340,6 +1378,10 @@ class ResponseService:
             parts = (candidates[0].get("content") or {}).get("parts") or []
             for part in parts:
                 if "text" in part and isinstance(part["text"], str):
+                    if part.get("thought") is True:
+                        if part["text"]:
+                            thought_chunks.append(part["text"])
+                        continue
                     text_chunks.append(part["text"])
                     model_parts.append({"text": part["text"]})
                 elif "functionCall" in part and isinstance(part["functionCall"], dict):
@@ -1380,7 +1422,8 @@ class ResponseService:
             )
 
         usage = self._extract_usage(resp_json.get("usageMetadata") or {})
-        return output_items, combined_text, model_parts, usage
+        reasoning_summary = "".join(thought_chunks) if thought_chunks else None
+        return output_items, combined_text, model_parts, usage, reasoning_summary
 
     @staticmethod
     def _empty_usage() -> dict[str, Any]:
@@ -1419,7 +1462,18 @@ class ResponseService:
         output_text: str,
         usage: dict[str, Any],
         error: dict[str, Any] | None = None,
+        reasoning_summary: str | None = None,
     ) -> dict[str, Any]:
+        reasoning_obj: dict[str, Any] = (
+            dict(request.reasoning)
+            if isinstance(request.reasoning, dict)
+            else {"effort": None, "summary": None}
+        )
+        reasoning_obj.setdefault("effort", None)
+        reasoning_obj.setdefault("summary", None)
+        if reasoning_summary is not None:
+            reasoning_obj["summary"] = reasoning_summary
+
         return {
             "id": response_id,
             "object": "response",
@@ -1434,7 +1488,7 @@ class ResponseService:
             "output_text": output_text,
             "parallel_tool_calls": True,
             "previous_response_id": request.previous_response_id,
-            "reasoning": request.reasoning or {"effort": None, "summary": None},
+            "reasoning": reasoning_obj,
             "store": request.store,
             "temperature": request.temperature,
             "text": request.text or {"format": {"type": "text"}},

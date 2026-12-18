@@ -7,6 +7,10 @@ from typing import Any
 import uuid
 
 from vertext_ai_proxy.core.exceptions import OpenAIAPIException
+from vertext_ai_proxy.models import (
+    should_enable_thinking_summary,
+    supports_thinking_summary,
+)
 from vertext_ai_proxy.schemas.responses import ResponseCreateRequest
 
 _DATA_URI_RE = re.compile(r"^data:([^;]+);base64,(.+)$", re.DOTALL)
@@ -183,6 +187,7 @@ def translate_request_to_interactions(
     request: ResponseCreateRequest,
     function_call_names: dict[str, str],
     stream: bool = False,
+    thinking_summary_mode: str = "off",
 ) -> dict[str, Any]:
     """将 OpenAI ResponseCreateRequest 翻译为 Vertex AI Interactions API 请求体。"""
     system_texts: list[str] = []
@@ -311,9 +316,26 @@ def translate_request_to_interactions(
     if request.max_output_tokens is not None:
         gen_config["max_output_tokens"] = request.max_output_tokens
 
-    if isinstance(request.reasoning, dict) and request.reasoning.get("effort"):
-        effort = str(request.reasoning["effort"]).lower()
-        gen_config["thinking_level"] = _THINKING_LEVELS.get(effort, "medium")
+    reasoning_effort: str | None = None
+    reasoning_summary_pref: str | None = None
+    if isinstance(request.reasoning, dict):
+        if request.reasoning.get("effort"):
+            reasoning_effort = str(request.reasoning["effort"]).strip().lower()
+            if reasoning_effort != "none":
+                gen_config["thinking_level"] = _THINKING_LEVELS.get(reasoning_effort, "medium")
+        if request.reasoning.get("summary"):
+            reasoning_summary_pref = str(request.reasoning["summary"]).strip().lower()
+
+    if reasoning_summary_pref in ("none", "off"):
+        gen_config["thinking_summaries"] = "none"
+    elif reasoning_summary_pref:
+        gen_config["thinking_summaries"] = "auto"
+    elif (
+        reasoning_effort != "none"
+        and supports_thinking_summary(request.model)
+        and should_enable_thinking_summary(thinking_summary_mode, stream)
+    ):
+        gen_config["thinking_summaries"] = "auto"
 
     if request.tool_choice is not None:
         if isinstance(request.tool_choice, str):

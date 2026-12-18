@@ -40,6 +40,8 @@ class ProxyConfig(BaseModel):
     models: list[str] = Field(default_factory=lambda: list(DEFAULT_MODELS))
     # /v1/responses 后端模式：auto（优先 Vertex AI Interactions，403 或不支持模型自动降级本地）| interactions | local
     responses_backend: Literal["auto", "interactions", "local"] = "auto"
+    # 思考摘要显示模式：off（关闭）| stream（仅流式启用，默认）| all（流式与非流式全部启用）
+    thinking_summary_mode: Literal["off", "stream", "all"] = "stream"
     # 可选：手动补充不支持 Vertex AI Interactions API 的模型列表（叠加在内置遗留对话模型清单之上，支持末尾 * 前缀通配）
     interactions_unsupported_models: list[str] = Field(default_factory=list)
     # /v1/responses 轻量内存态缓存上限与过期时间（秒）

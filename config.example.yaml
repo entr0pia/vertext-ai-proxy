@@ -20,6 +20,12 @@ proxy:
   # 模型名自动补全（将 gemini-2.5-flash 补全为 google/gemini-2.5-flash）
   auto_prefix_model: true
 
+  # 思考摘要显示模式（默认 stream）
+  # - off: 关闭自动注入（仅透传客户端原始参数）
+  # - stream: 仅流式请求（stream: true）自动启用思考摘要
+  # - all: 流式与非流式请求全部自动启用思考摘要
+  thinking_summary_mode: "stream"
+
 
   # 可选：连接 Google 时的本地出口代理（如本地 Clash 代理），留空则直连
   # http_proxy: "http://127.0.0.1:7890"

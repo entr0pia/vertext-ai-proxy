@@ -110,6 +110,10 @@ proxy:
 
   auto_prefix_model: true
 
+  # 可选：思考摘要显示模式（off | stream | all，默认 stream）
+  # off 关闭自动注入；stream 仅流式请求启用；all 流式与非流式全部启用
+  thinking_summary_mode: "stream"
+
   # 可选：/v1/responses 后端模式（auto | interactions | local，默认 auto）
   # auto 优先使用 Vertex AI 原生 Interactions API（需服务账号具备 roles/aiplatform.user），遇 403 自动降级到本地内存态
   # responses_backend: "auto"
