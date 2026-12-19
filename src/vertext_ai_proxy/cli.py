@@ -7,6 +7,7 @@ from vertext_ai_proxy._version import __version__
 from vertext_ai_proxy.app import create_app
 from vertext_ai_proxy.core.config import load_config, validate_config
 from vertext_ai_proxy.core.templates import DEFAULT_CONFIG_TEMPLATE
+from vertext_ai_proxy.core.verbosity import clamp_verbosity, resolve_uvicorn_log_level
 
 logger = logging.getLogger("vertext_ai_proxy.cli")
 
@@ -53,6 +54,8 @@ def handle_run(args: argparse.Namespace) -> int:
             config.server.port = args.port
         if args.log_level:
             config.server.log_level = args.log_level
+        if args.verbose > 0:
+            config.server.verbosity = clamp_verbosity(args.verbose)
 
         # 启动安全校验
         validate_config(config)
@@ -65,7 +68,9 @@ def handle_run(args: argparse.Namespace) -> int:
         app,
         host=config.server.host,
         port=config.server.port,
-        log_level=config.server.log_level.lower(),
+        log_level=resolve_uvicorn_log_level(
+            config.server.log_level, config.server.verbosity
+        ),
     )
     return 0
 
@@ -136,6 +141,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=["debug", "info", "warning", "error"],
         help="Uvicorn log level (default: from config, e.g. info).",
+    )
+    run_parser.add_argument(
+        "-v",
+        "--verbose",
+        action="count",
+        default=0,
+        help="Increase verbosity: -v (debug & upstream summary), -vv (redacted headers & error bodies), -vvv (truncated payloads & uvicorn/httpcore debug).",
     )
     run_parser.set_defaults(func=handle_run)
 

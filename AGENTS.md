@@ -17,6 +17,7 @@
 - **Images Generation & Editing**: Translates `POST /v1/images/generations` and `POST /v1/images/edits` (multipart) to Vertex AI Imagen (`:predict`) or Gemini image models (`:generateContent`), without format blocking or OpenAI model alias rewriting.
 - **Audio Speech & Transcription/Translation**: Translates `POST /v1/audio/speech` (TTS, upstream-driven audio passthrough with stdlib `wave` WAV/PCM conversion, no `ffmpeg`), `POST /v1/audio/transcriptions`, and `POST /v1/audio/translations` to Vertex AI Gemini `:generateContent`.
 - **Embeddings Proxy & Adaptation**: Translates standard OpenAI `POST /v1/embeddings` requests to Google Vertex AI native `:predict` or `:embedContent` endpoint, supporting `text-embedding-004`, `gemini-embedding-001`, `gemini-embedding-2`, and batching.
+- **Tiered Verbosity & Safe Tracing**: Supports `-v` / `-vv` / `-vvv` (`vap run`) and `server.verbosity` (`0..3`) via `core/verbosity.py`, progressively logging request summaries, redacted headers, upstream error bodies, and truncated JSON payloads while skipping binary and SSE streams.
 - **Secure by Default**: Binds to `127.0.0.1:8766` by default and enforces startup-time validation to halt execution if placeholder or empty keys are configured.
 
 ### Tech Stack
@@ -59,7 +60,8 @@ Vertext-AI-Proxy/
 │       │   ├── config.py        # Pydantic configuration loader & startup validator
 │       │   ├── exceptions.py    # OpenAIAPIException and handlers
 │       │   ├── security.py      # APIKeyValidator (constant-time token check)
-│       │   └── templates.py     # Embedded configuration template for 'vap init'
+│       │   ├── templates.py     # Embedded configuration template for 'vap init'
+│       │   └── verbosity.py     # Tiered verbosity logging, redaction & httpx hooks
 │       ├── schemas/             # Request/response DTOs
 │       │   ├── __init__.py
 │       │   ├── audio.py         # Audio TTS/STT schemas
@@ -103,6 +105,7 @@ Vertext-AI-Proxy/
     ├── test_responses.py        # Unit & integration tests for Responses API & memory store
     ├── test_schemas.py          # Unit tests for schema validation
     ├── test_security.py         # Unit tests for API key validation and 401 handling
+    ├── test_verbosity.py        # Unit tests for tiered verbosity, redaction & model error logging
     └── test_vertex_client.py    # Unit tests for VertexClient URL builders & error parsing
 ```
 

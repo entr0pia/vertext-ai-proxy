@@ -71,7 +71,10 @@ vap run
 
 支持的 CLI 参数：
 - `vap init [-f/--force]`：在当前目录创建 `config.local.yaml`（带防误覆盖保护）。
-- `vap run [-c/--config <path>] [-H/--host <host>] [-p/--port <port>]`：启动服务。
+- `vap run [-c/--config <path>] [-H/--host <host>] [-p/--port <port>] [--log-level <level>] [-v/-vv/-vvv]`：启动服务。
+  - `-v`（等级 1）：业务 `DEBUG`、下游/上游请求摘要与耗时、上游非 2xx 错误摘要。
+  - `-vv`（等级 2）：额外输出脱敏后的请求/响应头、上游非 2xx 错误体（上限 16KB）与 `httpx` 日志。
+  - `-vvv`（等级 3）：额外输出脱敏截断后的 JSON 请求/响应体（上限 8KB，自动折叠超长 base64、跳过二进制与 SSE 流体），并将 `httpx` / `httpcore` / `uvicorn` 升至 `DEBUG`。
 - `vap -v/--version`：查看当前工具版本。
 
 ---
@@ -103,6 +106,8 @@ Copy-Item config.example.yaml config.local.yaml
 server:
   host: "127.0.0.1"    # 默认仅允许本地访问
   port: 8766           # 默认端口
+  # 可选：分级话痨模式（0 | 1 | 2 | 3，默认 0；CLI 传入 -v/-vv/-vvv 时优先覆盖）
+  # verbosity: 0
 
 proxy:
   api_keys:
@@ -163,6 +168,7 @@ INFO:     Uvicorn running on http://127.0.0.1:8766 (Press CTRL+C to quit)
   - 默认仅监听本地回环地址（`127.0.0.1:8766`），杜绝局域网或公网非预期暴露。
   - **启动期强校验**：启动时检测到示例/占位 Key（如 `sk-change-this-...`）或空 Key 时，立即终止运行并报错提示。
   - `.gitignore` 默认严格忽略 `config.local.yaml` 与 `service_account.json`。
+- **分级话痨调试模式（`-v` / `-vv` / `-vvv`）**：通过 `vap run -v` 逐级放开上下游追踪、脱敏头、错误体与截断 JSON 正文日志，或通过 `server.verbosity` 持久化配置；默认不泄露任何密钥且不阻塞 SSE 流。
 - **多 Key 与网络代理**：支持多客户端 API Key 白名单配置，支持配置本地网络代理端口（`http_proxy`）。
 
 ---

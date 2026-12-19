@@ -51,13 +51,16 @@ class ModelService:
                 )
 
                 if resp.status_code != 200:
+                    err_msg = self.client.extract_upstream_error_message(resp)
                     if page_idx == 0:
                         logger.warning(
-                            f"Upstream publisher models returned status {resp.status_code}, falling back to config models."
+                            f"Upstream publisher models returned status {resp.status_code}"
+                            f"{f': {err_msg}' if err_msg else ''}, falling back to config models."
                         )
                     else:
                         logger.warning(
-                            f"Upstream publisher models page {page_idx + 1} returned status {resp.status_code}, stopping pagination."
+                            f"Upstream publisher models page {page_idx + 1} returned status {resp.status_code}"
+                            f"{f': {err_msg}' if err_msg else ''}, stopping pagination."
                         )
                     break
 

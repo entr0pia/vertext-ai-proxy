@@ -17,6 +17,13 @@ from vertext_ai_proxy.core.exceptions import (
     openai_exception_handler,
 )
 from vertext_ai_proxy.core.security import APIKeyValidator
+from vertext_ai_proxy.core.verbosity import (
+    clamp_verbosity,
+    configure_logging,
+    create_httpx_event_hooks,
+    redact_headers,
+    resolve_uvicorn_log_level,
+)
 from vertext_ai_proxy.proxy import VertexAIProxy
 from vertext_ai_proxy.routers.health import router as health_router
 from vertext_ai_proxy.routers.v1.audio import router as audio_router
@@ -29,16 +36,9 @@ from vertext_ai_proxy.routers.v1.responses import router as responses_router
 logger = logging.getLogger(__name__)
 
 
-def _configure_logging(log_level: str) -> None:
-    """配置 vertext_ai_proxy 命名空间日志，确保启动信息与版本号正常输出到控制台。"""
-    pkg_logger = logging.getLogger("vertext_ai_proxy")
-    level = getattr(logging, log_level.upper(), logging.INFO)
-    pkg_logger.setLevel(level)
-    if not pkg_logger.handlers and not logging.getLogger().handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter(
-            "%(levelname)s:     %(message)s"))
-        pkg_logger.addHandler(handler)
+def _configure_logging(log_level: str, verbosity: int = 0) -> None:
+    """兼容旧调用入口，委托给 core.verbosity.configure_logging。"""
+    configure_logging(log_level=log_level, verbosity=verbosity)
 
 
 def create_app(
@@ -56,6 +56,7 @@ def create_app(
     # 初始化 Token 管理器
     active_token_manager = token_manager or GCPTokenManager(active_config.gcp)
 
+    verbosity = clamp_verbosity(active_config.server.verbosity)
     created_client = False
     effective_http_client = http_client
     if effective_http_client is None:
@@ -68,6 +69,7 @@ def create_app(
                 max_keepalive_connections=20,
                 keepalive_expiry=60.0,
             ),
+            event_hooks=create_httpx_event_hooks(verbosity),
         )
         created_client = True
 
@@ -82,9 +84,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        _configure_logging(active_config.server.log_level)
+        configure_logging(active_config.server.log_level, verbosity=verbosity)
         logger.info(
             f"Vertex AI OpenAI Proxy v{__version__} started"
+            + (f" (verbosity={verbosity})" if verbosity > 0 else "")
         )
 
         warmup_task: asyncio.Task[None] | None = None
@@ -140,6 +143,25 @@ def create_app(
     # 注册符合 OpenAI 标准的异常拦截器
     app.add_exception_handler(OpenAIAPIException, openai_exception_handler)
 
+    if verbosity >= 1:
+        trace_logger = logging.getLogger("vertext_ai_proxy.trace")
+
+        @app.middleware("http")
+        async def trace_client_requests(request: Request, call_next):
+            started = time.perf_counter()
+            if verbosity >= 2:
+                trace_logger.debug(
+                    f"CLIENT >>> {request.method} {request.url.path} "
+                    f"headers={redact_headers(request.headers)}"
+                )
+            response = await call_next(request)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            trace_logger.debug(
+                f"CLIENT <<< {request.method} {request.url.path} -> "
+                f"{response.status_code} ({elapsed_ms:.1f}ms)"
+            )
+            return response
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
         request: Request, exc: RequestValidationError
@@ -193,7 +215,9 @@ def main() -> None:
         app,
         host=config.server.host,
         port=config.server.port,
-        log_level=config.server.log_level.lower(),
+        log_level=resolve_uvicorn_log_level(
+            config.server.log_level, config.server.verbosity
+        ),
     )
 
 

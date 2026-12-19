@@ -8,6 +8,8 @@ server:
   # 默认端口 8766
   port: 8766
   log_level: "info" # debug | info | warning | error
+  # 分级话痨模式：0 默认 | 1 请求摘要与上游错误 | 2 脱敏头与错误体 | 3 截断 JSON 正文与 uvicorn/httpcore debug
+  verbosity: 0
 
 proxy:
   # 客户端鉴权 API Key 列表

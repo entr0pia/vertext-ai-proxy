@@ -30,6 +30,7 @@ class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8766
     log_level: str = "info"
+    verbosity: int = Field(default=0, ge=0, le=3)
 
 
 class ProxyConfig(BaseModel):
