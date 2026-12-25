@@ -209,7 +209,7 @@ $env:PYTHONUTF8=1; uv run pytest tests/test_proxy.py
 ## 7. OpenSpec Workflow
 
 This project adheres to the **OpenSpec** specification-driven change management workflow:
-- `openspec/specs/openai-proxy/spec.md`: The single source of truth for the proxy's observable behavior.
+- `openspec/specs/proxy-runtime/spec.md` & `openspec/specs/openai-api/spec.md`: The canonical sources of truth for proxy runtime architecture and OpenAI API compatibility.
 - Before introducing substantial feature changes, use the OpenSpec workflow (`/openspec-explore`, `/openspec-propose`, `/openspec-apply-change`, `/openspec-archive-change`).
 - **Mandatory End-to-End (E2E) Verification**:
   - After completing tasks in `/openspec-apply-change` and before archiving or committing, ALWAYS execute an end-to-end integration test against the running proxy server (`http://127.0.0.1:8766` with local `config.local.yaml`) to verify real upstream Vertex AI connectivity and protocol behavior without mocks.
