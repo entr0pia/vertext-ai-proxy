@@ -22,10 +22,12 @@ from vertext_ai_proxy.schemas.responses import (
     ResponseDeleteResult,
 )
 from vertext_ai_proxy.services.interactions_adapter import (
+    SKIP_THOUGHT_SIGNATURE_VALIDATOR,
     InteractionsSSETranslator,
     build_openai_response_object,
     empty_usage,
-    extract_function_calls_from_interaction,
+    extract_interaction_call_metadata,
+    pick_non_empty,
     strip_model_prefix,
     translate_interaction_to_openai_response,
     translate_request_to_interactions,
@@ -102,6 +104,7 @@ class ResponseService:
         self._interactions_cooldown_seconds = interactions_cooldown_seconds
         self._interactions_cooldown_until: float = 0.0
         self._interaction_call_names: OrderedDict[str, str] = OrderedDict()
+        self._thought_signatures: OrderedDict[str, str] = OrderedDict()
         self._active_interactions: dict[str, ActiveResponseHandle] = {}
 
     @property
@@ -123,15 +126,22 @@ class ResponseService:
             self._interactions_cooldown_seconds,
         )
 
-    def _remember_function_calls(self, mapping: dict[str, str]) -> None:
-        for call_id, fn_name in mapping.items():
-            if not call_id or not fn_name:
+    @staticmethod
+    def _remember_lru_mapping(cache: OrderedDict[str, str], mapping: dict[str, str]) -> None:
+        for key, value in mapping.items():
+            if not key or not value:
                 continue
-            if call_id in self._interaction_call_names:
-                self._interaction_call_names.move_to_end(call_id)
-            self._interaction_call_names[call_id] = fn_name
-        while len(self._interaction_call_names) > _DEFAULT_CALL_NAME_CACHE_LIMIT:
-            self._interaction_call_names.popitem(last=False)
+            if key in cache:
+                cache.move_to_end(key)
+            cache[key] = value
+        while len(cache) > _DEFAULT_CALL_NAME_CACHE_LIMIT:
+            cache.popitem(last=False)
+
+    def _remember_function_calls(self, mapping: dict[str, str]) -> None:
+        self._remember_lru_mapping(self._interaction_call_names, mapping)
+
+    def _remember_thought_signatures(self, mapping: dict[str, str]) -> None:
+        self._remember_lru_mapping(self._thought_signatures, mapping)
 
     def _should_route_id_to_local(self, response_id: str) -> bool:
         mode = self.backend_mode
@@ -172,29 +182,39 @@ class ResponseService:
         # mode == "interactions"
         return await self._create_interactions(request, allow_403_fallback=False)
 
-    async def _resolve_missing_function_names(
+    async def _resolve_interaction_history(
         self, request: ResponseCreateRequest
-    ) -> dict[str, str]:
-        known = dict(self._interaction_call_names)
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        known_names = dict(self._interaction_call_names)
+        known_sigs = dict(self._thought_signatures)
         if not isinstance(request.input, list):
-            return known
+            return known_names, known_sigs
 
         missing_call_ids: set[str] = set()
+        missing_sig_ids: set[str] = set()
         for item in request.input:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") == "function_call":
+            item_type = item.get("type")
+            if item_type == "function_call":
                 call_id = str(item.get("call_id") or item.get("id") or "")
                 fn_name = str(item.get("name") or "")
                 if call_id and fn_name:
-                    known[call_id] = fn_name
-            elif item.get("type") == "function_call_output":
+                    known_names[call_id] = fn_name
+                raw_sig = pick_non_empty(
+                    item.get("thought_signature"), item.get("signature")
+                )
+                if call_id and raw_sig is not None:
+                    known_sigs[call_id] = raw_sig
+                elif call_id and call_id not in known_sigs:
+                    missing_sig_ids.add(call_id)
+            elif item_type == "function_call_output":
                 call_id = str(item.get("call_id") or "")
-                if call_id and not item.get("name") and call_id not in known:
+                if call_id and not item.get("name") and call_id not in known_names:
                     missing_call_ids.add(call_id)
 
         if (
-            missing_call_ids
+            (missing_call_ids or missing_sig_ids)
             and request.previous_response_id
             and not request.previous_response_id.startswith("resp_")
         ):
@@ -207,30 +227,34 @@ class ResponseService:
                     timeout=self.client.config.gcp.timeout_seconds,
                 )
                 if resp.status_code == 200:
-                    recovered = extract_function_calls_from_interaction(resp.json())
-                    self._remember_function_calls(recovered)
-                    known.update(recovered)
+                    recovered_names, recovered_sigs = extract_interaction_call_metadata(resp.json())
+                    self._remember_function_calls(recovered_names)
+                    self._remember_thought_signatures(recovered_sigs)
+                    known_names.update(recovered_names)
+                    known_sigs.update(recovered_sigs)
             except Exception as exc:
                 logger.debug(
-                    "Best-effort function name recovery via GET /interactions/%s failed: %s",
+                    "Best-effort interaction metadata recovery via GET /interactions/%s failed: %s",
                     request.previous_response_id,
                     exc,
                 )
-        return known
+        return known_names, known_sigs
 
     async def _create_interactions(
         self,
         request: ResponseCreateRequest,
         allow_403_fallback: bool,
     ) -> Response:
-        function_call_names = await self._resolve_missing_function_names(request)
+        function_call_names, thought_signatures = await self._resolve_interaction_history(request)
         payload = translate_request_to_interactions(
             request=request,
             function_call_names=function_call_names,
             stream=request.stream,
             thinking_summary_mode=self.client.config.proxy.thinking_summary_mode,
+            thought_signatures=thought_signatures,
         )
         self._remember_function_calls(function_call_names)
+        self._remember_thought_signatures(thought_signatures)
 
         if request.stream:
             return await self._handle_interactions_streaming(
@@ -288,12 +312,15 @@ class ResponseService:
 
         interaction_json = resp.json()
         discovered_calls: dict[str, str] = {}
+        discovered_sigs: dict[str, str] = {}
         openai_resp = translate_interaction_to_openai_response(
             interaction=interaction_json,
             request=request,
             function_call_names=discovered_calls,
+            thought_signatures=discovered_sigs,
         )
         self._remember_function_calls(discovered_calls)
+        self._remember_thought_signatures(discovered_sigs)
         return JSONResponse(status_code=200, content=openai_resp)
 
     async def _handle_interactions_streaming(
@@ -340,9 +367,11 @@ class ResponseService:
             )
 
         discovered_calls: dict[str, str] = {}
+        discovered_sigs: dict[str, str] = {}
         translator = InteractionsSSETranslator(
             request=request,
             function_call_names=discovered_calls,
+            thought_signatures=discovered_sigs,
         )
         cancel_event = asyncio.Event()
         registered_id: str | None = None
@@ -390,6 +419,7 @@ class ResponseService:
                         yield frame
 
                 self._remember_function_calls(discovered_calls)
+                self._remember_thought_signatures(discovered_sigs)
                 for frame in translator.finalize_if_needed(cancelled=cancel_event.is_set()):
                     yield frame
             except Exception as exc:
@@ -408,6 +438,7 @@ class ResponseService:
                 yield translator._emit("response.failed", {"response": failed_resp})
             finally:
                 self._remember_function_calls(discovered_calls)
+                self._remember_thought_signatures(discovered_sigs)
                 if registered_id is not None:
                     self._active_interactions.pop(registered_id, None)
                 await upstream_response.aclose()
@@ -748,9 +779,14 @@ class ResponseService:
             )
 
         resp_json = resp.json()
+        discovered_sigs: dict[str, str] = {}
         output_items, combined_text, model_parts, usage, reasoning_summary = (
-            self._parse_vertex_response(resp_json, function_call_names)
+            self._parse_vertex_response(
+                resp_json, function_call_names, discovered_sigs
+            )
         )
+        self._remember_function_calls(function_call_names)
+        self._remember_thought_signatures(discovered_sigs)
 
         final_resp = self._build_openai_response(
             request=request,
@@ -847,6 +883,8 @@ class ResponseService:
             output_items: list[dict[str, Any]] = []
             model_parts: list[dict[str, Any]] = []
             thought_chunks: list[str] = []
+            discovered_sigs: dict[str, str] = {}
+            latest_thought_sig: str | None = None
             accumulated_text = ""
             text_item_id: str | None = None
             text_output_index: int | None = None
@@ -882,6 +920,10 @@ class ResponseService:
                     parts = (candidates[0].get("content") or {}).get("parts") or []
 
                     for part in parts:
+                        part_sig = pick_non_empty(part.get("thoughtSignature"))
+                        if part_sig is not None:
+                            latest_thought_sig = part_sig
+
                         if "text" in part and isinstance(part["text"], str):
                             delta_text = part["text"]
                             if not delta_text:
@@ -940,7 +982,14 @@ class ResponseService:
                             call_id = f"call_{uuid.uuid4().hex[:24]}"
                             fc_id = f"fc_{uuid.uuid4().hex[:24]}"
                             function_call_names[call_id] = fn_name
-                            model_parts.append({"functionCall": {"name": fn_name, "args": fn_args}})
+                            fc_sig = pick_non_empty(part.get("thoughtSignature"), latest_thought_sig)
+                            fc_model_part: dict[str, Any] = {
+                                "functionCall": {"name": fn_name, "args": fn_args}
+                            }
+                            if fc_sig is not None:
+                                fc_model_part["thoughtSignature"] = fc_sig
+                                discovered_sigs[call_id] = fc_sig
+                            model_parts.append(fc_model_part)
 
                             fc_output_index = len(output_items)
                             fc_item_start: dict[str, Any] = {
@@ -1072,6 +1121,8 @@ class ResponseService:
                 )
                 yield _emit("response.failed", {"response": failed_resp})
             finally:
+                self._remember_function_calls(function_call_names)
+                self._remember_thought_signatures(discovered_sigs)
                 self.store.unregister_active(response_id)
                 await upstream_response.aclose()
 
@@ -1100,14 +1151,21 @@ class ResponseService:
             return system_texts, [{"role": "user", "parts": [{"text": raw_input}]}]
 
         contents: list[dict[str, Any]] = []
+        pending_reasoning_sig: str | None = None
         for item in raw_input:
             if not isinstance(item, dict):
                 continue
 
             item_type = item.get("type")
+            if item_type == "reasoning":
+                pending_reasoning_sig = pick_non_empty(
+                    item.get("encrypted_content"), pending_reasoning_sig
+                )
+                continue
+
             if item_type == "function_call":
                 fn_name = str(item.get("name", ""))
-                call_id = str(item.get("call_id", ""))
+                call_id = str(item.get("call_id") or item.get("id") or "")
                 if call_id and fn_name:
                     function_call_names[call_id] = fn_name
                 raw_args = item.get("arguments", "{}")
@@ -1120,15 +1178,28 @@ class ResponseService:
                     parsed_args = raw_args
                 else:
                     parsed_args = {}
+                fc_sig = pick_non_empty(
+                    item.get("thought_signature"),
+                    item.get("signature"),
+                    self._thought_signatures.get(call_id) if call_id else None,
+                    pending_reasoning_sig,
+                    SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+                )
+                fc_part: dict[str, Any] = {
+                    "functionCall": {"name": fn_name, "args": parsed_args}
+                }
+                if fc_sig is not None:
+                    fc_part["thoughtSignature"] = fc_sig
                 contents.append(
                     {
                         "role": "model",
-                        "parts": [{"functionCall": {"name": fn_name, "args": parsed_args}}],
+                        "parts": [fc_part],
                     }
                 )
                 continue
 
             if item_type == "function_call_output":
+                pending_reasoning_sig = None
                 call_id = str(item.get("call_id", ""))
                 fn_name = str(item.get("name") or function_call_names.get(call_id, "unknown_function"))
                 raw_output = item.get("output", "")
@@ -1161,6 +1232,7 @@ class ResponseService:
                 continue
 
             # 普通消息条目（user / assistant / system / developer）
+            pending_reasoning_sig = None
             role = str(item.get("role", "user")).lower()
             raw_content = item.get("content", "")
             parts = self._translate_message_content(raw_content)
@@ -1367,16 +1439,22 @@ class ResponseService:
         self,
         resp_json: dict[str, Any],
         function_call_names: dict[str, str],
+        thought_signatures: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], dict[str, Any], str | None]:
         output_items: list[dict[str, Any]] = []
         text_chunks: list[str] = []
         thought_chunks: list[str] = []
         model_parts: list[dict[str, Any]] = []
+        latest_thought_sig: str | None = None
 
         candidates = resp_json.get("candidates") or []
         if candidates:
             parts = (candidates[0].get("content") or {}).get("parts") or []
             for part in parts:
+                part_sig = pick_non_empty(part.get("thoughtSignature"))
+                if part_sig is not None:
+                    latest_thought_sig = part_sig
+
                 if "text" in part and isinstance(part["text"], str):
                     if part.get("thought") is True:
                         if part["text"]:
@@ -1390,7 +1468,15 @@ class ResponseService:
                     fn_args = fn_call.get("args") or {}
                     call_id = f"call_{uuid.uuid4().hex[:24]}"
                     function_call_names[call_id] = fn_name
-                    model_parts.append({"functionCall": {"name": fn_name, "args": fn_args}})
+                    fc_sig = pick_non_empty(part.get("thoughtSignature"), latest_thought_sig)
+                    fc_model_part: dict[str, Any] = {
+                        "functionCall": {"name": fn_name, "args": fn_args}
+                    }
+                    if fc_sig is not None:
+                        fc_model_part["thoughtSignature"] = fc_sig
+                        if thought_signatures is not None:
+                            thought_signatures[call_id] = fc_sig
+                    model_parts.append(fc_model_part)
                     output_items.append(
                         {
                             "id": f"fc_{uuid.uuid4().hex[:24]}",
