@@ -23,6 +23,16 @@ _THINKING_LEVELS: dict[str, str] = {
     "xhigh": "xhigh",
 }
 
+SKIP_THOUGHT_SIGNATURE_VALIDATOR = "skip_thought_signature_validator"
+
+
+def pick_non_empty(*values: Any) -> str | None:
+    """返回首个非空且去除首尾空白的字符串。"""
+    for val in values:
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
 _STATUS_MAP: dict[str, str] = {
     "completed": "completed",
     "requires_action": "completed",
@@ -188,6 +198,7 @@ def translate_request_to_interactions(
     function_call_names: dict[str, str],
     stream: bool = False,
     thinking_summary_mode: str = "off",
+    thought_signatures: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """将 OpenAI ResponseCreateRequest 翻译为 Vertex AI Interactions API 请求体。"""
     system_texts: list[str] = []
@@ -199,11 +210,19 @@ def translate_request_to_interactions(
         interactions_input = request.input
     else:
         parsed_entries: list[tuple[str, Any]] = []
+        pending_reasoning_sig: str | None = None
+        last_fc_sig: str | None = None
         for item in request.input:
             if not isinstance(item, dict):
                 continue
 
             item_type = item.get("type")
+            if item_type == "reasoning":
+                pending_reasoning_sig = pick_non_empty(
+                    item.get("encrypted_content"), pending_reasoning_sig
+                )
+                continue
+
             if item_type == "function_call":
                 fn_name = str(item.get("name", ""))
                 call_id = str(item.get("call_id") or item.get("id") or "")
@@ -219,6 +238,18 @@ def translate_request_to_interactions(
                     parsed_args = raw_args
                 else:
                     parsed_args = {}
+
+                sig = pick_non_empty(
+                    item.get("thought_signature"),
+                    item.get("signature"),
+                    thought_signatures.get(call_id) if (call_id and thought_signatures) else None,
+                    pending_reasoning_sig,
+                    SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+                )
+                if sig is not None and sig != last_fc_sig:
+                    parsed_entries.append(("thought", {"type": "thought", "signature": sig}))
+                    last_fc_sig = sig
+
                 parsed_entries.append(
                     (
                         "function_call",
@@ -233,6 +264,8 @@ def translate_request_to_interactions(
                 continue
 
             if item_type == "function_call_output":
+                pending_reasoning_sig = None
+                last_fc_sig = None
                 call_id = str(item.get("call_id", ""))
                 fn_name = str(
                     item.get("name") or function_call_names.get(call_id) or "unknown_function"
@@ -251,6 +284,8 @@ def translate_request_to_interactions(
                 )
                 continue
 
+            pending_reasoning_sig = None
+            last_fc_sig = None
             role = str(item.get("role", "user")).lower()
             blocks = _translate_content_to_blocks(item.get("content", ""))
 
@@ -454,25 +489,46 @@ def build_openai_response_object(
     }
 
 
-def extract_function_calls_from_interaction(interaction: dict[str, Any]) -> dict[str, str]:
-    """从 Interaction 对象中提取 call_id -> function_name 映射。"""
-    mapping: dict[str, str] = {}
+def extract_interaction_call_metadata(
+    interaction: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """从 Interaction 对象中提取 call_id -> function_name 与 call_id -> thought_signature 映射。"""
+    names: dict[str, str] = {}
+    signatures: dict[str, str] = {}
+    latest_thought_sig: str | None = None
     steps = interaction.get("steps") or interaction.get("outputs") or []
     for step in steps:
         if not isinstance(step, dict):
             continue
-        if step.get("type") == "function_call":
+        step_type = step.get("type")
+        if step_type == "thought":
+            latest_thought_sig = pick_non_empty(step.get("signature"))
+        elif step_type == "function_call":
             call_id = str(step.get("id") or step.get("call_id") or "")
             name = str(step.get("name") or "")
             if call_id and name:
-                mapping[call_id] = name
-    return mapping
+                names[call_id] = name
+            resolved_sig = pick_non_empty(
+                step.get("signature"), step.get("thought_signature"), latest_thought_sig
+            )
+            if call_id and resolved_sig is not None:
+                signatures[call_id] = resolved_sig
+        elif step_type in ("function_result", "user_input"):
+            latest_thought_sig = None
+    return names, signatures
+
+
+def extract_function_calls_from_interaction(interaction: dict[str, Any]) -> dict[str, str]:
+    """从 Interaction 对象中提取 call_id -> function_name 映射。"""
+    names, _ = extract_interaction_call_metadata(interaction)
+    return names
 
 
 def translate_interaction_to_openai_response(
     interaction: dict[str, Any],
     request: ResponseCreateRequest | None = None,
     function_call_names: dict[str, str] | None = None,
+    thought_signatures: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """将 Vertex AI Interaction 对象翻译为 OpenAI Responses JSON 对象。"""
     response_id = str(interaction.get("id") or f"int_{uuid.uuid4().hex[:24]}")
@@ -482,6 +538,7 @@ def translate_interaction_to_openai_response(
     output_items: list[dict[str, Any]] = []
     text_chunks: list[str] = []
     thought_summaries: list[str] = []
+    latest_thought_sig: str | None = None
 
     steps = interaction.get("steps") or interaction.get("outputs") or []
     for step in steps:
@@ -520,6 +577,11 @@ def translate_interaction_to_openai_response(
                 )
             if function_call_names is not None and call_id and fn_name:
                 function_call_names[call_id] = fn_name
+            resolved_sig = pick_non_empty(
+                step.get("signature"), step.get("thought_signature"), latest_thought_sig
+            )
+            if thought_signatures is not None and call_id and resolved_sig is not None:
+                thought_signatures[call_id] = resolved_sig
             output_items.append(
                 {
                     "id": f"fc_{uuid.uuid4().hex[:24]}",
@@ -532,6 +594,7 @@ def translate_interaction_to_openai_response(
             )
 
         elif step_type == "thought":
+            latest_thought_sig = pick_non_empty(step.get("signature"))
             summary = step.get("summary")
             if isinstance(summary, str) and summary.strip():
                 thought_summaries.append(summary.strip())
@@ -540,6 +603,8 @@ def translate_interaction_to_openai_response(
                     if isinstance(s_block, dict) and isinstance(s_block.get("text"), str):
                         if s_block["text"].strip():
                             thought_summaries.append(s_block["text"].strip())
+        elif step_type in ("function_result", "user_input"):
+            latest_thought_sig = None
 
     combined_text = "".join(text_chunks)
     if combined_text or (not output_items and status in ("completed", "incomplete")):
@@ -599,9 +664,11 @@ class InteractionsSSETranslator:
         self,
         request: ResponseCreateRequest,
         function_call_names: dict[str, str] | None = None,
+        thought_signatures: dict[str, str] | None = None,
     ) -> None:
         self.request = request
         self.function_call_names = function_call_names if function_call_names is not None else {}
+        self.thought_signatures = thought_signatures if thought_signatures is not None else {}
         self.seq = 0
         self.response_id: str = f"int_{uuid.uuid4().hex[:24]}"
         self.created_at: int = int(time.time())
@@ -611,6 +678,7 @@ class InteractionsSSETranslator:
         self.accumulated_text = ""
         self.latest_usage = empty_usage()
         self.thought_summaries: list[str] = []
+        self._latest_thought_signature: str | None = None
         self._active_steps: dict[int, dict[str, Any]] = {}
 
     def _emit(self, event_type: str, data: dict[str, Any]) -> str:
@@ -682,6 +750,11 @@ class InteractionsSSETranslator:
         fn_name = str(step.get("name") or "")
         if call_id and fn_name:
             self.function_call_names[call_id] = fn_name
+        resolved_sig = pick_non_empty(
+            step.get("signature"), step.get("thought_signature"), self._latest_thought_signature
+        )
+        if call_id and resolved_sig is not None:
+            self.thought_signatures[call_id] = resolved_sig
 
         fc_id = f"fc_{uuid.uuid4().hex[:24]}"
         output_index = len(self.output_items)
@@ -836,7 +909,11 @@ class InteractionsSSETranslator:
             elif step_type == "function_call":
                 events.extend(self._start_function_call_step(step_index, step))
             elif step_type == "thought":
-                self._active_steps[step_index] = {"kind": "thought"}
+                init_sig = step.get("signature") if isinstance(step.get("signature"), str) else ""
+                self._latest_thought_signature = pick_non_empty(init_sig)
+                self._active_steps[step_index] = {"kind": "thought", "signature": init_sig}
+            elif step_type in ("function_result", "user_input"):
+                self._latest_thought_signature = None
             return events
 
         if event_type == "step.delta":
@@ -886,6 +963,18 @@ class InteractionsSSETranslator:
                 if isinstance(content, dict) and isinstance(content.get("text"), str):
                     if content["text"]:
                         self.thought_summaries.append(content["text"])
+            elif delta_type == "thought_signature":
+                sig_chunk = delta.get("signature")
+                if isinstance(sig_chunk, str) and sig_chunk:
+                    if active and active.get("kind") == "thought":
+                        active["signature"] = active.get("signature", "") + sig_chunk
+                        self._latest_thought_signature = pick_non_empty(
+                            active["signature"], self._latest_thought_signature
+                        )
+                    else:
+                        self._latest_thought_signature = pick_non_empty(
+                            sig_chunk, self._latest_thought_signature
+                        )
             return events
 
         if event_type == "step.stop":
@@ -893,7 +982,7 @@ class InteractionsSSETranslator:
             if isinstance(event_data.get("usage"), dict):
                 self.latest_usage = translate_interactions_usage(event_data["usage"])
             active = self._active_steps.pop(step_index, None)
-            if active is not None:
+            if active is not None and active.get("kind") != "thought":
                 events.extend(self._close_step(active, cancelled=False))
             return events
 

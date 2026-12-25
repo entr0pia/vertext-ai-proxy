@@ -11,6 +11,7 @@ from vertext_ai_proxy.app import create_app
 from vertext_ai_proxy.core.config import AppConfig, GCPConfig, ProxyConfig
 from vertext_ai_proxy.schemas.responses import ResponseCreateRequest
 from vertext_ai_proxy.services.interactions_adapter import (
+    SKIP_THOUGHT_SIGNATURE_VALIDATOR,
     InteractionsSSETranslator,
     translate_interaction_to_openai_response,
     translate_request_to_interactions,
@@ -557,19 +558,35 @@ def test_interactions_translate_request_turns_and_function_result():
     )
     assert stateless_tool_payload["input"] == [
         {"type": "user_input", "content": [{"type": "text", "text": "Weather in Tokyo?"}]},
-        {
-            "type": "function_call",
-            "id": "call_1",
-            "name": "get_weather",
-            "arguments": {"city": "Tokyo"},
-        },
-        {
-            "type": "function_result",
-            "name": "get_weather",
-            "call_id": "call_1",
-            "result": [{"type": "text", "text": '{"temp": 22}'}],
-        },
+        {"type": "thought", "signature": SKIP_THOUGHT_SIGNATURE_VALIDATOR},
+        {"type": "function_call", "id": "call_1", "name": "get_weather", "arguments": {"city": "Tokyo"}},
+        {"type": "function_result", "name": "get_weather", "call_id": "call_1", "result": [{"type": "text", "text": '{"temp": 22}'}]},
     ]
+    assert translate_request_to_interactions(
+        stateless_tool_req, function_call_names={}, thought_signatures={"call_1": "sig_real"}
+    )["input"][1] == {"type": "thought", "signature": "sig_real"}
+
+    # Consecutive parallel calls share one thought; reasoning.encrypted_content supplies signature
+    parallel_req = ResponseCreateRequest(
+        model="gemini-3.8-flash",
+        input=[
+            {"role": "user", "content": "Check two"},
+            {"type": "reasoning", "encrypted_content": "sig_r"},
+            {"type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "get_weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "function_call_output", "call_id": "c2", "output": "ok"},
+        ],
+    )
+    shared = translate_request_to_interactions(parallel_req, {}, thought_signatures={"c1": "s", "c2": "s"})
+    assert [s["type"] for s in shared["input"]] == [
+        "user_input", "thought", "function_call", "function_call", "function_result", "function_result",
+    ]
+    by_reasoning = translate_request_to_interactions(parallel_req, {})
+    assert [s["type"] for s in by_reasoning["input"]] == [
+        "user_input", "thought", "function_call", "function_call", "function_result", "function_result",
+    ]
+    assert by_reasoning["input"][1] == {"type": "thought", "signature": "sig_r"}
 
     tool_req = ResponseCreateRequest(
         model="gemini-3.8-flash",
@@ -616,7 +633,10 @@ def test_interactions_translate_response_steps_usage_and_status():
         ],
     }
     discovered: dict[str, str] = {}
-    resp = translate_interaction_to_openai_response(interaction, function_call_names=discovered)
+    discovered_sigs: dict[str, str] = {}
+    resp = translate_interaction_to_openai_response(
+        interaction, function_call_names=discovered, thought_signatures=discovered_sigs
+    )
 
     assert resp["id"] == "ChA_interaction_001"
     assert resp["status"] == "completed"
@@ -629,6 +649,7 @@ def test_interactions_translate_response_steps_usage_and_status():
     assert resp["output"][1]["name"] == "get_weather"
     assert json.loads(resp["output"][1]["arguments"]) == {"city": "Osaka"}
     assert discovered == {"call_xyz": "get_weather"}
+    assert discovered_sigs == {"call_xyz": "sig123"}
     assert resp["usage"] == {
         "input_tokens": 11,
         "input_tokens_details": {"cached_tokens": 5},
@@ -641,7 +662,10 @@ def test_interactions_translate_response_steps_usage_and_status():
 def test_interactions_sse_translator_text_and_function_call():
     req = ResponseCreateRequest(model="gemini-3.8-flash", input="Weather?", stream=True)
     discovered: dict[str, str] = {}
-    translator = InteractionsSSETranslator(request=req, function_call_names=discovered)
+    discovered_sigs: dict[str, str] = {}
+    translator = InteractionsSSETranslator(
+        request=req, function_call_names=discovered, thought_signatures=discovered_sigs
+    )
 
     upstream_events = [
         {
@@ -708,6 +732,7 @@ def test_interactions_sse_translator_text_and_function_call():
         "response.completed",
     ]
     assert discovered == {"fc_99": "get_weather"}
+    assert discovered_sigs == {"fc_99": "abc"}
     completed = parsed[-1][1]["response"]
     assert completed["id"] == "ChA_stream_1"
     assert completed["status"] == "completed"
@@ -1337,3 +1362,285 @@ def test_responses_auto_mode_upstream_prev_id_does_not_fall_back_blindly():
     assert resp.status_code == 400
     assert len(called_urls) == 1
     assert called_urls[0].endswith("/interactions")
+
+
+@pytest.mark.asyncio
+async def test_responses_interactions_stateless_tool_replay_thought_signature():
+    captured_payloads: list[dict] = []
+    streams = [
+        [
+            'data: {"event_type":"interaction.created","interaction":{"id":"ChA_t1","status":"in_progress","model":"gemini-3.8-flash"}}',
+            'data: {"event_type":"step.start","index":0,"step":{"type":"thought"}}',
+            'data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"SIG_P1_"}}',
+            'data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"P2"}}',
+            'data: {"event_type":"step.stop","index":0}',
+            'data: {"event_type":"step.start","index":1,"step":{"type":"function_call","id":"call_live_1","name":"list_agent_models","arguments":{}}}',
+            'data: {"event_type":"step.stop","index":1}',
+            'data: {"event_type":"interaction.completed","interaction":{"id":"ChA_t1","status":"requires_action","usage":{"total_input_tokens":5,"total_output_tokens":5,"total_tokens":10}}}',
+        ],
+        [
+            'data: {"event_type":"interaction.created","interaction":{"id":"ChA_t2","status":"in_progress","model":"gemini-3.8-flash"}}',
+            'data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}',
+            'data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"OK"}}',
+            'data: {"event_type":"step.stop","index":0}',
+            'data: {"event_type":"interaction.completed","interaction":{"id":"ChA_t2","status":"completed","usage":{"total_input_tokens":8,"total_output_tokens":2,"total_tokens":10}}}',
+        ],
+    ]
+
+    def fake_build_request(method, url, headers=None, json=None, timeout=None):
+        captured_payloads.append(json)
+        return MagicMock(url=url)
+
+    async def fake_send(req, stream=True):
+        lines = streams.pop(0)
+        resp = MagicMock(status_code=200, aclose=AsyncMock())
+
+        async def _iter():
+            for ln in lines:
+                yield ln
+
+        resp.aiter_lines = _iter
+        return resp
+
+    mock_http = MagicMock(spec=httpx.AsyncClient, build_request=MagicMock(side_effect=fake_build_request), send=AsyncMock(side_effect=fake_send), aclose=AsyncMock())
+    app = _make_app(mock_http, responses_backend="interactions")
+    headers = {"Authorization": "Bearer sk-resp-test-key"}
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post("/v1/responses", headers=headers, json={"model": "gemini-3.8-flash", "store": False, "stream": True, "input": "Models?"})).status_code == 200
+        r2 = await client.post(
+            "/v1/responses",
+            headers=headers,
+            json={
+                "model": "gemini-3.8-flash",
+                "store": False,
+                "stream": True,
+                "input": [
+                    {"role": "user", "content": "Models?"},
+                    {"type": "function_call", "call_id": "call_live_1", "name": "list_agent_models", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_live_1", "output": "[]"},
+                ],
+            },
+        )
+        assert r2.status_code == 200 and "OK" in r2.text
+
+    assert captured_payloads[1]["input"][1] == {"type": "thought", "signature": "SIG_P1_P2"}
+
+
+def test_responses_local_mode_thought_signature_and_fallback():
+    captured_payloads: list[dict] = []
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        captured_payloads.append(json)
+        if len(captured_payloads) == 1:
+            return httpx.Response(200, json={"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "list_agent_models", "args": {}}, "thoughtSignature": "LOCAL_SIG"}]}}]})
+        return httpx.Response(200, json={"candidates": [{"content": {"role": "model", "parts": [{"text": "Done"}]}}]})
+
+    mock_http = MagicMock(spec=httpx.AsyncClient, post=AsyncMock(side_effect=fake_post), aclose=AsyncMock())
+    client = TestClient(_make_app(mock_http, responses_backend="local"))
+    headers = {"Authorization": "Bearer sk-resp-test-key"}
+
+    r1 = client.post("/v1/responses", headers=headers, json={"model": "gemini-3.8-flash", "store": False, "input": "List"})
+    call_id = next(item for item in r1.json()["output"] if item["type"] == "function_call")["call_id"]
+
+    assert client.post("/v1/responses", headers=headers, json={"model": "gemini-3.8-flash", "store": False, "input": [{"role": "user", "content": "List"}, {"type": "function_call", "call_id": call_id, "name": "list_agent_models", "arguments": "{}"}, {"type": "function_call_output", "call_id": call_id, "output": "[]"}]}).status_code == 200
+    assert captured_payloads[1]["contents"][1]["parts"][0]["thoughtSignature"] == "LOCAL_SIG"
+
+    assert client.post("/v1/responses", headers=headers, json={"model": "gemini-3.8-flash", "store": False, "input": [{"role": "user", "content": "List"}, {"type": "function_call", "call_id": "call_unknown", "name": "list_agent_models", "arguments": "{}"}, {"type": "function_call_output", "call_id": "call_unknown", "output": "[]"}]}).status_code == 200
+    assert captured_payloads[2]["contents"][1]["parts"][0]["thoughtSignature"] == SKIP_THOUGHT_SIGNATURE_VALIDATOR
+
+    # Consecutive parallel calls share reasoning.encrypted_content in local mode too
+    assert client.post(
+        "/v1/responses",
+        headers=headers,
+        json={
+            "model": "gemini-3.8-flash",
+            "store": False,
+            "input": [
+                {"role": "user", "content": "Check two"},
+                {"type": "reasoning", "encrypted_content": "sig_r_local"},
+                {"type": "function_call", "call_id": "pc1", "name": "list_agent_models", "arguments": "{}"},
+                {"type": "function_call", "call_id": "pc2", "name": "list_agent_models", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "pc1", "output": "[]"},
+                {"type": "function_call_output", "call_id": "pc2", "output": "[]"},
+            ],
+        },
+    ).status_code == 200
+    assert captured_payloads[3]["contents"][1]["parts"][0]["thoughtSignature"] == "sig_r_local"
+    assert captured_payloads[3]["contents"][2]["parts"][0]["thoughtSignature"] == "sig_r_local"
+
+
+@pytest.mark.asyncio
+async def test_responses_local_streaming_preserves_thought_signature_with_thought_text():
+    captured_payloads: list[dict] = []
+    stream_lines = [
+        'data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Thinking...","thoughtSignature":"STREAM_THOUGHT_SIG"}]}}]}',
+        'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"Tokyo"}}}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"thoughtsTokenCount":2,"totalTokenCount":10}}',
+    ]
+
+    def fake_build_request(method, url, headers=None, json=None, timeout=None):
+        captured_payloads.append(json)
+        return MagicMock(url=url)
+
+    async def fake_send(req, stream=True):
+        if len(captured_payloads) == 1:
+            resp = MagicMock(status_code=200, aclose=AsyncMock())
+
+            async def _iter():
+                for ln in stream_lines:
+                    yield ln
+
+            resp.aiter_lines = _iter
+            return resp
+        resp = MagicMock(status_code=200, aclose=AsyncMock())
+
+        async def _iter2():
+            yield 'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Sunny"}]}}]}'
+
+        resp.aiter_lines = _iter2
+        return resp
+
+    mock_http = MagicMock(
+        spec=httpx.AsyncClient,
+        build_request=MagicMock(side_effect=fake_build_request),
+        send=AsyncMock(side_effect=fake_send),
+        aclose=AsyncMock(),
+    )
+    app = _make_app(mock_http, responses_backend="local")
+    headers = {"Authorization": "Bearer sk-resp-test-key"}
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        r1 = await client.post(
+            "/v1/responses",
+            headers=headers,
+            json={"model": "gemini-3.8-flash", "store": False, "stream": True, "input": "Weather?"},
+        )
+        assert r1.status_code == 200
+        completed_event = None
+        for block in r1.text.split("\n\n"):
+            if "event: response.completed" in block:
+                for ln in block.splitlines():
+                    if ln.startswith("data:"):
+                        completed_event = json.loads(ln[5:].strip())
+        assert completed_event is not None
+        resp_obj = completed_event["response"]
+        assert resp_obj["reasoning"]["summary"] == "Thinking..."
+        assert resp_obj["output_text"] == ""
+        call_id = next(item for item in resp_obj["output"] if item["type"] == "function_call")["call_id"]
+
+        r2 = await client.post(
+            "/v1/responses",
+            headers=headers,
+            json={
+                "model": "gemini-3.8-flash",
+                "store": False,
+                "stream": True,
+                "input": [
+                    {"role": "user", "content": "Weather?"},
+                    {"type": "function_call", "call_id": call_id, "name": "get_weather", "arguments": '{"city": "Tokyo"}'},
+                    {"type": "function_call_output", "call_id": call_id, "output": "22C"},
+                ],
+            },
+        )
+        assert r2.status_code == 200 and "Sunny" in r2.text
+
+    assert captured_payloads[1]["contents"][1]["parts"][0]["thoughtSignature"] == "STREAM_THOUGHT_SIG"
+
+
+def test_responses_interactions_recovers_thought_signature_via_get():
+    captured_payloads: list[dict] = []
+    get_urls: list[str] = []
+
+    async def fake_get(url, headers=None, timeout=None):
+        get_urls.append(url)
+        return httpx.Response(
+            200,
+            json={
+                "id": "ChA_prev",
+                "status": "requires_action",
+                "steps": [
+                    {"type": "thought", "signature": "RECOVERED_SIG"},
+                    {"type": "function_call", "id": "call_rec_1", "name": "get_weather", "arguments": {"city": "Osaka"}},
+                ],
+            },
+        )
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        captured_payloads.append(json)
+        return httpx.Response(
+            200,
+            json={
+                "id": "ChA_next",
+                "status": "completed",
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Recovered OK"}]}],
+            },
+        )
+
+    mock_http = MagicMock(
+        spec=httpx.AsyncClient,
+        get=AsyncMock(side_effect=fake_get),
+        post=AsyncMock(side_effect=fake_post),
+        aclose=AsyncMock(),
+    )
+    client = TestClient(_make_app(mock_http, responses_backend="interactions"))
+    resp = client.post(
+        "/v1/responses",
+        headers={"Authorization": "Bearer sk-resp-test-key"},
+        json={
+            "model": "gemini-3.8-flash",
+            "previous_response_id": "ChA_prev",
+            "input": [
+                {"type": "function_call", "call_id": "call_rec_1", "name": "get_weather", "arguments": '{"city": "Osaka"}'},
+                {"type": "function_call_output", "call_id": "call_rec_1", "output": "rain"},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    assert len(get_urls) == 1 and get_urls[0].endswith("/interactions/ChA_prev")
+    assert captured_payloads[0]["input"][0] == {"type": "thought", "signature": "RECOVERED_SIG"}
+
+
+def test_interactions_thought_signature_does_not_leak_across_steps():
+    from vertext_ai_proxy.services.interactions_adapter import extract_interaction_call_metadata
+
+    interaction = {
+        "id": "ChA_multi",
+        "status": "completed",
+        "steps": [
+            {"type": "thought", "signature": "TURN1_SIG"},
+            {"type": "function_call", "id": "c1", "name": "tool_a", "arguments": {}},
+            {"type": "function_result", "call_id": "c1", "name": "tool_a", "result": [{"type": "text", "text": "ok"}]},
+            {"type": "function_call", "id": "c2", "name": "tool_b", "arguments": {}},
+            {"type": "thought", "summary": [{"type": "text", "text": "No signature"}]},
+            {"type": "function_call", "id": "c3", "name": "tool_c", "arguments": {}},
+        ],
+    }
+    names, sigs = extract_interaction_call_metadata(interaction)
+    assert names == {"c1": "tool_a", "c2": "tool_b", "c3": "tool_c"}
+    assert sigs == {"c1": "TURN1_SIG"}
+
+    sigs_resp: dict[str, str] = {}
+    translate_interaction_to_openai_response(interaction, thought_signatures=sigs_resp)
+    assert sigs_resp == {"c1": "TURN1_SIG"}
+
+    sse_sigs: dict[str, str] = {}
+    translator = InteractionsSSETranslator(
+        request=ResponseCreateRequest(model="gemini-3.8-flash", input="Hi", stream=True),
+        thought_signatures=sse_sigs,
+    )
+    events = [
+        {"event_type": "interaction.created", "interaction": {"id": "ChA_s"}},
+        {"event_type": "step.start", "index": 0, "step": {"type": "thought", "signature": "SSE_SIG_1"}},
+        {"event_type": "step.stop", "index": 0},
+        {"event_type": "step.start", "index": 1, "step": {"type": "function_call", "id": "sc1", "name": "tool_a", "arguments": {}}},
+        {"event_type": "step.stop", "index": 1},
+        {"event_type": "step.start", "index": 2, "step": {"type": "model_output"}},
+        {"event_type": "step.stop", "index": 2},
+        {"event_type": "step.start", "index": 3, "step": {"type": "function_call", "id": "sc2", "name": "tool_b", "arguments": {}}},
+        {"event_type": "step.stop", "index": 3},
+        {"event_type": "step.start", "index": 4, "step": {"type": "thought"}},
+        {"event_type": "step.stop", "index": 4},
+        {"event_type": "step.start", "index": 5, "step": {"type": "function_call", "id": "sc3", "name": "tool_c", "arguments": {}}},
+        {"event_type": "step.stop", "index": 5},
+    ]
+    for ev in events:
+        translator.process_event(ev)
+    assert sse_sigs == {"sc1": "SSE_SIG_1", "sc2": "SSE_SIG_1"}
